@@ -21,8 +21,11 @@
 
 #include <Wire.h>
 #include <SPI.h>
+#include <FS.h>
+#include <SPIFFS.h>
 #include <Adafruit_Sensor.h>
 #include "Adafruit_BME680.h"
+#include <ArduinoJson.h>
 
 //* Uncomment the line below if using a v1 PCB.
 ////#define USE_OLD_PINMAP
@@ -72,7 +75,87 @@
 Adafruit_BME680 bme(BME_CS, BME_MOSI, BME_MISO,  BME_SCK);    // custom SPI
 //* Banner
 bool WakeButtonPressed = false;
-unsigned long LoopMillis = 0;   
+unsigned long LoopMillis = 0;
+
+//* SPIFFS JSON Configuration Handling
+char device_id[32] = "YOUR_DEVICE_ID";
+char firebase_user[32] = "";
+char firebase_pass[32] = "";
+char firebase_url[80] = "";
+char firebase_api[80] = "";
+char deepsleep_inteval[6] = "";
+char bme680_heater_temp[10] = "";
+char bme680_heater_time[10] = "";
+signed char bme680_temp_offset[10] = {0};
+signed char bme680_humidity_offset[10] = {0};
+bool bUseLEDs = true;
+
+//* Loads custom parameters from /config.json on SPIFFS.
+void ConfigRead() {
+
+  Serial.printf_P(PSTR("Checking SPIFFS... "));
+  if (SPIFFS.begin()) {
+    if (SPIFFS.exists("/config.json")) {
+
+      //* file exists, reading and loading
+      Serial.printf_P(PSTR("OK!\r\nReading config file... "));
+      File configFile = SPIFFS.open("/config.json", "r");
+
+      if (configFile) {
+
+        Serial.printf_P(PSTR("OK!\r\n"));
+        size_t size = configFile.size();
+
+        //* Allocate a buffer to store contents of the file.
+        std::unique_ptr<char[]> buf(new char[size]);
+        configFile.readBytes(buf.get(), size);
+
+        DynamicJsonDocument json(1024);
+        auto deserializeError = deserializeJson(json, buf.get());
+        if ( ! deserializeError ) {
+
+          //* Load JSON
+          strcpy(firebase_user, json["firebase_user"]);
+          strcpy(firebase_pass, json["firebase_pass"]);
+          strcpy(firebase_url, json["firebase_url"]);
+          strcpy(firebase_api, json["firebase_api"]);
+          strcpy(device_id, json["device_id"]);
+          strcpy(deepsleep_inteval, json["sleep_inteval"]);
+
+          //* Offsets are floats.
+          dtostrf(json["temp_offset"], -4, 2,(char *)bme680_temp_offset);
+          dtostrf(json["humidity_offset"], -4, 2, (char *)bme680_humidity_offset);
+
+          //* Heater settings
+          strcpy(bme680_heater_temp, json["heater_temp"]);
+          strcpy(bme680_heater_time, json["heater_time"]);
+
+          //* LEDs are boolean.
+          bUseLEDs = (bool(json["use_leds"])) ;
+
+          //Print config values from SPIFFS.
+          Serial.printf_P(PSTR("firebase_user: %s\r\n"),firebase_user);
+          Serial.printf_P(PSTR("firebase_pass: %s\r\n"),firebase_pass);
+          Serial.printf_P(PSTR("firebase_url: %s\r\n"),firebase_url);
+          Serial.printf_P(PSTR("firebase_api: %s\r\n"),firebase_api);
+          Serial.printf_P(PSTR("device_id: %s\r\n"),device_id);
+          Serial.printf_P(PSTR("deepsleep_inteval: %s\r\n"),deepsleep_inteval);
+          Serial.printf_P(PSTR("use_leds: %s\r\n"), bUseLEDs ? "true" : "false");
+          Serial.printf_P(PSTR("temp_offset: %s\r\n"),bme680_temp_offset);
+          Serial.printf_P(PSTR("humidity_offset: %s\r\n"),bme680_humidity_offset);
+          Serial.printf_P(PSTR("heater_temp: %s\r\n"),bme680_heater_temp);
+          Serial.printf_P(PSTR("heater_time: %s\r\n"),bme680_heater_time);
+
+        }
+      }
+    }else{
+      Serial.printf_P(PSTR("config.json not found!\r\n"));
+    }
+  }else{
+    Serial.printf_P(PSTR("Failed! SPIFFS not mounted.\r\n"));
+  }
+}
+
 
 bool isUsbConnected() {
 
@@ -86,6 +169,7 @@ bool isUsbConnected() {
   gpio_pullup_dis((gpio_num_t)USB_ADC);
   gpio_pulldown_dis((gpio_num_t)USB_ADC);
   delay(20);
+
   // Freshly charged NiMH (>2550 mV) AND discharging NiMH (<2330 mV) -> Battery Mode
   // Regulated 5V USB / Testpoint (2330 - 2550 mV) -> USB Mode
   int vin_sw_mv = analogReadMilliVolts(USB_ADC);
@@ -117,18 +201,15 @@ void ReadBattery(){
     //* Enable Battery mosfet, give it time to open.
     pinMode(VBAT_EN, OUTPUT);
     digitalWrite(VBAT_EN, HIGH);
-    Serial.printf_P(PSTR("Enabling Battery MOSFET...\r\n"));
     delay(100);
   #endif
 
   //* Read the battery voltage from the ADC pin.
   unsigned int adcValue = analogRead(BATTERY_ADC);
-  Serial.printf_P(PSTR("Battery ADC (RAW): %u\r\n"), adcValue);
 
   //* Shut off the battery mosfet to save power on v2 PCBs.
   #ifndef USE_OLD_PINMAP
     digitalWrite(VBAT_EN, LOW);
-    Serial.printf_P(PSTR("Disabling Battery MOSFET...\r\n"));
   #endif
 
   //* Cap the ADC value to min/max first
@@ -228,6 +309,7 @@ void setup() {
   //* Banner
   Serial.begin(115200);
   GetDebugInfo();
+  ConfigRead();
 
   // Check USB/Battery status.
   Serial.print(F("Checking Power source... "));
@@ -336,15 +418,6 @@ void loop() {
     Serial.print(F("Gas = "));
     Serial.print(bme.gas_resistance / 1000.0);
     Serial.println(F(" KOhms"));
-
-    // Check USB/Battery status
-    Serial.print(F("Checking Power source... "));
-    if (isUsbConnected()){
-      Serial.println(F("USB."));
-    }else{
-      Serial.println(F("Battery."));
-      ReadBattery();
-    }
 
     // Check Wake button
     Serial.print(F("Checking Wake button-press... "));
